@@ -1,9 +1,11 @@
 """Bounded, advisory geometry extraction for the existing Airport Maps job."""
 from collections import Counter
 from ctypes import byref, c_float, c_int, c_uint
+from functools import lru_cache
 from hashlib import sha256
 import io
 import math
+import re
 
 from PIL import Image, ImageOps
 
@@ -182,7 +184,182 @@ def runway_controls(geo):
     return [(key,max(((a,b) for a in nodes for b in nodes),key=lambda ends:math.dist(*ends))) for key,nodes in sorted(groups.items())[:24]]
 
 
-def align(shapes, geo, size, controls):
+def normalize_runway_glyph(mask):
+    import cv2
+    return cv2.resize(mask, (24, 32), interpolation=cv2.INTER_AREA).astype('float32') / 255
+
+
+@lru_cache(maxsize=1)
+def runway_glyph_templates():
+    import cv2
+    import numpy as np
+    from PIL import ImageDraw, ImageFont
+
+    templates = {}
+    font = ImageFont.load_default(size=48)
+    for char in '0123456789LRC':
+        samples = []
+        for face in (cv2.FONT_HERSHEY_SIMPLEX, cv2.FONT_HERSHEY_DUPLEX):
+            for stroke in (2, 4, 6):
+                canvas = np.zeros((64, 64), dtype='uint8')
+                cv2.putText(canvas, char, (4, 54), face, 1.65, 255, stroke, cv2.LINE_AA)
+                samples.append(canvas)
+        for stroke in (0, 1, 2):
+            canvas = Image.new('L', (64, 64))
+            ImageDraw.Draw(canvas).text((4, 0), char, font=font, fill=255, stroke_width=stroke)
+            samples.append(np.asarray(canvas))
+        templates[char] = []
+        for sample in samples:
+            x, y, w, h = cv2.boundingRect(sample)
+            templates[char].append((normalize_runway_glyph(sample[y:y+h, x:x+w]), w/h))
+    return templates
+
+
+def runway_end_labels(mask, axes):
+    """Read short, horizontal runway designators next to the ends of dark runway strokes."""
+    import cv2
+    import numpy as np
+
+    _, components, stats, centers = cv2.connectedComponentsWithStats(mask)
+    height, width = mask.shape
+    resolution = max(width, height)
+    glyphs = []
+    templates = runway_glyph_templates()
+    for index, ((left, top, w, h, area), (x, y)) in enumerate(zip(stats[1:], centers[1:]), 1):
+        if not .005*resolution <= h <= .027*resolution or not .19*h <= w <= 1.15*h or area < .22*w*h:
+            continue
+        if not any(math.dist(end, (x, y)) < .06*resolution for axis in axes for end in axis):
+            continue
+        shape = normalize_runway_glyph((components[top:top+h,left:left+w] == index).astype('uint8')*255)
+        costs = sorted((min(float(np.mean(np.abs(shape-ref)))+.18*abs(w/h-aspect)
+                            for ref,aspect in source),char) for char,source in templates.items())
+        letters = {char:score for score,char in costs if score <= .26 and score <= costs[0][0]+.045}
+        if letters:
+            glyphs.append((x,y,left,w,h,letters))
+    return glyphs
+
+
+def runway_label_score(glyphs, end, opposite, name):
+    vector = ((end[0]-opposite[0]),(end[1]-opposite[1]))
+    length = math.hypot(*vector)
+    if length <= 0:
+        return None
+    ux, uy = (v/length for v in vector)
+    nearby = []
+    for glyph in glyphs:
+        x,y,_,_,h,_ = glyph
+        dx,dy=x-end[0],y-end[1]
+        if -.7*h <= dx*ux+dy*uy <= 4.5*h and abs(dx*uy-dy*ux)<=3*h:
+            nearby.append(glyph)
+    best = None
+    for first in nearby:
+        if name[0] not in first[-1]:
+            continue
+        groups = [(first[-1][name[0]], first)]
+        for char in name[1:]:
+            groups = [(cost+g[-1][char],g) for cost,previous in groups for g in nearby
+                      if char in g[-1] and -.10*previous[4]<=g[2]-previous[2]-previous[3]<=.55*previous[4]
+                      and abs(g[1]-previous[1])<=.24*previous[4]
+                      and .78<=g[4]/previous[4]<=1.24]
+        for cost,last in groups:
+            center=((first[0]+last[0])/2,(first[1]+last[1])/2)
+            score=cost/len(name)+.012*math.dist(center,end)/first[4]
+            if best is None or score<best:
+                best=score
+    return best
+
+
+def measure_runway_stroke(mask, axis):
+    """Estimate the centerline and width from multiple mid-runway cross sections."""
+    import numpy as np
+
+    start,end = np.asarray(axis,dtype=float)
+    direction = end-start
+    length = np.linalg.norm(direction)
+    perpendicular = np.array([-direction[1],direction[0]])/length
+    limit = round(max(mask.shape)*.04)
+    offsets = np.arange(-limit,limit+1)
+    widths,centers = [],[]
+    for position in np.linspace(.14,.86,19):
+        line = np.rint(start+position*direction+offsets[:,None]*perpendicular).astype(int)
+        x,y = line.T
+        inside = (x>=0)&(x<mask.shape[1])&(y>=0)&(y<mask.shape[0])
+        ink = np.zeros(len(offsets),dtype=bool)
+        ink[inside] = mask[y[inside],x[inside]]!=0
+        edges = np.flatnonzero(np.diff(np.r_[False,ink,False]))
+        tracks = [(lo-limit,hi-limit-1) for lo,hi in zip(edges[::2],edges[1::2])
+                  if 4<=hi-lo<=limit and lo-limit<=4 and hi-limit>=-4]
+        if tracks:
+            lo,hi=min(tracks,key=lambda span:max(0,span[0],-span[1]))
+            widths.append(hi-lo+1)
+            centers.append((lo+hi)/2)
+    if len(widths)<11:
+        return axis,None
+    width=float(np.median(widths))
+    samples=[c for c,w in zip(centers,widths) if .75*width<=w<=1.25*width]
+    if len(samples)<9:
+        return axis,None
+    center=perpendicular*np.median(samples)
+    return [(start+center).tolist(),(end+center).tolist()],width
+
+
+def align_labelled_runways(image, axes, known, widths, ground_factor):
+    """Direction is accepted only if both printed ends match their surveyed designations."""
+    from itertools import product
+    import cv2
+    import numpy as np
+
+    mask=cv2.inRange(cv2.cvtColor(np.asarray(image),cv2.COLOR_RGB2GRAY),0,114)
+    glyphs = runway_end_labels(mask, axes)
+    centered = [measure_runway_stroke(mask,axis) for axis in axes]
+    alternatives = []
+    for name,target in known:
+        names = name.split('/')
+        if len(names)!=2 or any(not re.fullmatch(r'(?:0[1-9]|[12][0-9]|3[0-6])[LRC]?',end) for end in names):
+            return None
+        matches = []
+        for index,((centerline,pixel_width),axis) in enumerate(zip(centered,axes)):
+            for reverse in (False,True):
+                labels = axis[::-1] if reverse else axis
+                order = centerline[::-1] if reverse else centerline
+                scores = [runway_label_score(glyphs,labels[i],labels[1-i],name) for i,name in enumerate(names)]
+                if None in scores:
+                    continue
+                scale = math.dist(*target)*ground_factor/math.dist(*order)
+                if len(known)==1 and name in widths and (pixel_width is None or not .55<=pixel_width*scale/widths[name]<=1.7):
+                    continue
+                if .1<=scale<=80:
+                    matches.append((sum(scores)/2,index,order,target))
+        if not matches:
+            return None
+        alternatives.append(sorted(matches,key=lambda match:match[0])[:8])
+
+    solutions = []
+    for combination in product(*alternatives):
+        if len({item[1] for item in combination})!=len(known):
+            continue
+        source = [point for item in combination for point in item[2]]
+        target = [point for item in combination for point in item[3]]
+        transform = similarity(source,target)
+        errors = [math.dist(mapped(transform,p),q)*ground_factor for p,q in zip(source,target)]
+        rms = math.sqrt(sum(e*e for e in errors)/len(errors))
+        if rms<=45 and max(errors)<=80:
+            score = sum(item[0] for item in combination)/len(known)+rms/350
+            solutions.append((score,transform,errors,combination))
+    if not solutions:
+        return None
+    solutions.sort(key=lambda item:item[0])
+    score,transform,errors,combination = solutions[0]
+    corners = ((0,0),(image.width,image.height))
+    for other,guess,_,_ in solutions[1:]:
+        if other>score+.035:
+            break
+        if max(math.dist(mapped(transform,p),mapped(guess,p))*ground_factor for p in corners)>95:
+            return None
+    return transform,errors,[dict(candidate=item[1]+1,ref=name) for (name,_),item in zip(known,combination)]
+
+
+def align(shapes, geo, size, controls, labelled_image=None):
     import numpy as np
     width,height=size
     ground_factor=math.cos(math.radians((geo['bounds']['min_lat']+geo['bounds']['max_lat'])/2))
@@ -234,8 +411,16 @@ def align(shapes, geo, size, controls):
             if math.dist(mapped(transform,(width/2,height/2)),mapped(solutions[1][2],(width/2,height/2)))*ground_factor>50:
                 return None, {'method':'none','usable':False,'message':'Several runway matches fit. Set manual control points.'}
         method='runway-match';matches=[dict(candidate=i+1,ref=known[j][0]) for i,j,_ in pairs]
+    elif labelled_image is not None and 1<=len(known)<=2:
+        widths={f['properties']['ref']:width for f in geo['features']
+                if (width:=f['properties'].get('width_m',0))>0}
+        labelled = align_labelled_runways(labelled_image,axes,known,widths,ground_factor)
+        if labelled is None:
+            return None, {'method':'none','usable':False,'message':'The printed runway end labels could not be matched unambiguously.'}
+        transform,errors,matches=labelled
+        method='runway-match'
     else:
-        return None, {'method':'none','usable':False,'message':'Three matched runway axes are needed for automatic alignment. Set manual control points.'}
+        return None, {'method':'none','usable':False,'message':'No reliable surveyed runway match. Set manual control points.'}
     rms=math.sqrt(sum(e*e for e in errors)/len(errors))
     usable=.1<=abs(transform[0])*ground_factor<=80 and rms<=(45 if controls else 80) and max(errors)<=(80 if controls else 165)
     return transform, dict(method=method,usable=usable,rms_m=round(rms,1),max_m=round(max(errors),1),
@@ -362,6 +547,12 @@ def surveyed_runways(icao, archive):
                     if row['ICAO_ID'] == icao and row['ARPT_STATUS'] == 'O'}
         if len(airports) != 1:
             return []
+        widths = {}
+        if 'APT_RWY.csv' in data.namelist():
+            with data.open('APT_RWY.csv') as runway_file:
+                for row in csv.DictReader(io.TextIOWrapper(runway_file, encoding='utf-8-sig')):
+                    if row['SITE_NO'] in airports and row['RWY_WIDTH'].isdigit() and int(row['RWY_WIDTH'])>0:
+                        widths[row['RWY_ID']]=int(row['RWY_WIDTH'])*.3048
         ends = defaultdict(dict)
         with data.open('APT_RWY_END.csv') as runway_file:
             for row in csv.DictReader(io.TextIOWrapper(runway_file, encoding='utf-8-sig')):
@@ -371,7 +562,7 @@ def surveyed_runways(icao, archive):
                 if coordinate(coords):
                     ends[row['RWY_ID']][row['RWY_END_ID']] = coords
     return [dict(geometry=dict(type='LineString',coordinates=[points[end] for end in ref.split('/')]),
-                 properties=dict(feature='runway',ref=ref))
+                 properties=dict(feature='runway',ref=ref,width_m=widths.get(ref,0)))
             for ref,points in sorted(ends.items()) if len(points)==2 and set(ref.split('/'))==set(points)]
 
 
@@ -394,9 +585,9 @@ def prepare_overlay(raw, airport, runways, controls=()):
     if controls:
         extent={key:value+(-.05 if key.startswith('min_') else .05) for key,value in extent.items()}
     shapes=[] if controls else structural_shapes(white,[])
-    transform,fit=align(shapes,dict(bounds=extent,features=runways),rgba.size,controls)
+    transform,fit=align(shapes,dict(bounds=extent,features=runways),rgba.size,controls,white)
     if not fit['usable'] or fit['rms_m']>45 or fit['max_m']>80:
-        raise ValueError('Diagram alignment needs three distinct reference points or matching surveyed runways')
+        raise ValueError(fit['message'] if not fit['usable'] else 'Runway match exceeds the overlay accuracy limit.')
     width,height=rgba.size
     corners=[mapped(transform,p) for p in ((0,0),(width,0),(0,height),(width,height))]
     left,right=min(x for x,_ in corners),max(x for x,_ in corners)
