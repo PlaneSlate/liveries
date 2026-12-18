@@ -17,6 +17,7 @@ MAX_IMAGE_PIXELS = 36_000_000
 MAX_PAGES = 50
 MAX_CANDIDATES = 180
 KINDS = ('runway', 'taxiway', 'apron', 'terminal', 'building', 'hangar')
+RUNWAY_END = re.compile(r'(?:0[1-9]|[12][0-9]|3[0-6])[LRC]?')
 
 
 def read_diagram(raw, format, page):
@@ -249,7 +250,7 @@ def runway_label_score(glyphs, end, opposite, name):
     for glyph in glyphs:
         x,y,_,_,h,_ = glyph
         dx,dy=x-end[0],y-end[1]
-        if -.7*h <= dx*ux+dy*uy <= 4.5*h and abs(dx*uy-dy*ux)<=3*h:
+        if -1.6*h <= dx*ux+dy*uy <= 5.5*h and abs(dx*uy-dy*ux)<=4.8*h:
             nearby.append(glyph)
     best = None
     for first in nearby:
@@ -263,6 +264,10 @@ def runway_label_score(glyphs, end, opposite, name):
                       and .78<=g[4]/previous[4]<=1.24]
         for cost,last in groups:
             center=((first[0]+last[0])/2,(first[1]+last[1])/2)
+            dx,dy=center[0]-end[0],center[1]-end[1]
+            if not (-1.15*first[4] <= dx*ux+dy*uy <= 4.7*first[4]
+                    and abs(dx*uy-dy*ux)<=3.9*first[4]):
+                continue
             score=cost/len(name)+.012*math.dist(center,end)/first[4]
             if best is None or score<best:
                 best=score
@@ -315,7 +320,7 @@ def align_labelled_runways(image, axes, known, widths, ground_factor):
     alternatives = []
     for name,target in known:
         names = name.split('/')
-        if len(names)!=2 or any(not re.fullmatch(r'(?:0[1-9]|[12][0-9]|3[0-6])[LRC]?',end) for end in names):
+        if len(names)!=2 or any(not RUNWAY_END.fullmatch(end) for end in names):
             return None
         matches = []
         for index,((centerline,pixel_width),axis) in enumerate(zip(centered,axes)):
@@ -332,9 +337,17 @@ def align_labelled_runways(image, axes, known, widths, ground_factor):
                     matches.append((sum(scores)/2,index,order,target))
         if not matches:
             return None
+        if len(known)==1:
+            # A fragmented Hough line can end early while still finding the same two labels.
+            matches=[row for row in matches if not any(
+                math.dist(*other[2])>1.018*math.dist(*row[2]) and other[0]<=row[0]+.025
+                and max(math.dist(a,b) for a,b in zip(other[2],row[2]))<.09*math.dist(*other[2])
+                for other in matches
+            )]
         alternatives.append(sorted(matches,key=lambda match:match[0])[:8])
 
     solutions = []
+    parallel = []
     for combination in product(*alternatives):
         if len({item[1] for item in combination})!=len(known):
             continue
@@ -345,18 +358,78 @@ def align_labelled_runways(image, axes, known, widths, ground_factor):
         rms = math.sqrt(sum(e*e for e in errors)/len(errors))
         if rms<=45 and max(errors)<=80:
             score = sum(item[0] for item in combination)/len(known)+rms/350
-            solutions.append((score,transform,errors,combination))
+            solutions.append((score,transform,errors,combination,{}))
+        elif len(known)==2:
+            centerline=align_parallel_centerlines(mask,combination,known,widths,ground_factor)
+            if centerline:
+                transform,errors,details=centerline
+                score=sum(item[0] for item in combination)/2+max(errors)/350
+                parallel.append((score,transform,errors,combination,details))
+    if not solutions:
+        solutions=parallel
     if not solutions:
         return None
     solutions.sort(key=lambda item:item[0])
-    score,transform,errors,combination = solutions[0]
+    score,transform,errors,combination,details = solutions[0]
     corners = ((0,0),(image.width,image.height))
-    for other,guess,_,_ in solutions[1:]:
+    for other,guess,_,_,_ in solutions[1:]:
         if other>score+.035:
             break
         if max(math.dist(mapped(transform,p),mapped(guess,p))*ground_factor for p in corners)>95:
             return None
-    return transform,errors,[dict(candidate=item[1]+1,ref=name) for (name,_),item in zip(known,combination)]
+    return transform,errors,[dict(candidate=item[1]+1,ref=name) for (name,_),item in zip(known,combination)],details
+
+
+def align_parallel_centerlines(mask, combination, known, widths, ground_factor):
+    """Align two independently labelled parallel runways with unevenly drawn ends."""
+    import numpy as np
+
+    def complex_points(points, image=False):
+        return np.array([complex(x,-y if image else y) for x,y in points])
+
+    # Survey listings can designate the first end in opposite directions across two strips.
+    source=np.array([complex_points(item[2],True) for item in combination])
+    surveyed=np.array([complex_points(item[3]) for item in combination])
+    source_axis=source[:,1]-source[:,0]; surveyed_axis=surveyed[:,1]-surveyed[:,0]
+    directions=surveyed_axis/abs(surveyed_axis)
+    if (abs((directions[0]/directions[1]).imag)>.05
+            or abs((source_axis[0]/source_axis[1]).imag)/abs(source_axis[0]/source_axis[1])>.05):
+        return None
+    orientation=np.mean(directions*np.conj(source_axis/abs(source_axis)))
+    if abs(orientation)<.99:
+        return None
+    orientation/=abs(orientation)
+    direction=directions[0]
+    target_centers=surveyed.mean(axis=1)/direction
+    source_centers=(orientation*source).mean(axis=1)/direction
+    surveyed_separation=(target_centers[1]-target_centers[0]).imag
+    chart_separation=(source_centers[1]-source_centers[0]).imag
+    if abs(surveyed_separation)*ground_factor<120 or abs(chart_separation)<25:
+        return None
+    scale=surveyed_separation/chart_separation
+    if not .1<=scale*ground_factor<=80 or not np.all((.89<=scale*abs(source_axis)/abs(surveyed_axis))&
+                                                    (scale*abs(source_axis)/abs(surveyed_axis)<=1.11)):
+        return None
+    offsets=(surveyed-orientation*scale*source)/direction
+    translation=complex(np.median(offsets.real),np.mean(offsets.imag))*direction
+    transform=orientation*scale,translation
+    differences=((transform[0]*source+translation-surveyed)*np.conj(directions[:,None]))*ground_factor
+    across=np.abs(differences.imag)
+    along=np.abs(differences.real)
+    if (across.max()>20 or np.min(np.max(along,axis=1))>45
+            or np.any(along>np.minimum(150,.10*abs(surveyed_axis[:,None])*ground_factor))):
+        return None
+    for (name,_),image_ends,expected in zip(known,source,surveyed):
+        directed_axis=[[pattern.real,-pattern.imag] for pattern in image_ends]
+        _,stroke=measure_runway_stroke(mask,directed_axis)
+        if stroke is None or name in widths and not .55<=stroke*scale*ground_factor/widths[name]<=1.7:
+            return None
+        sample=(expected[0]+(expected[1]-expected[0])*np.linspace(.15,.85,25)-translation)/transform[0]
+        x,y=np.rint(sample.real).astype(int),np.rint(-sample.imag).astype(int)
+        valid=(x>=0)&(x<mask.shape[1])&(y>=0)&(y<mask.shape[0])
+        if not np.all(valid) or np.mean(mask[y,x]!=0)<.92:
+            return None
+    return transform,across.ravel().tolist(),dict(metric='centerline',longitudinal_max_m=round(float(along.max()),1))
 
 
 def align_overlay_geometry(image, axes, features, ground_factor):
@@ -528,6 +601,7 @@ def align(shapes, geo, size, controls, labelled_image=None):
     ground_factor=math.cos(math.radians((geo['bounds']['min_lat']+geo['bounds']['max_lat'])/2))
     axes=[coords for kind,typ,coords in shapes if kind=='runway'][:24]
     known=runway_controls(geo)
+    diagnostics={}
     if controls:
         source=[(p['image'][0]*width,p['image'][1]*height) for p in controls]
         target=[project(*p['geo']) for p in controls]
@@ -580,13 +654,13 @@ def align(shapes, geo, size, controls, labelled_image=None):
         labelled = align_labelled_runways(labelled_image,axes,known,widths,ground_factor)
         if labelled is None:
             return None, {'method':'none','usable':False,'message':'The printed runway end labels could not be matched unambiguously.'}
-        transform,errors,matches=labelled
+        transform,errors,matches,diagnostics=labelled
         method='runway-match'
     else:
         return None, {'method':'none','usable':False,'message':'No reliable surveyed runway match. Set manual control points.'}
     rms=math.sqrt(sum(e*e for e in errors)/len(errors))
     usable=.1<=abs(transform[0])*ground_factor<=80 and rms<=(45 if controls else 80) and max(errors)<=(80 if controls else 165)
-    return transform, dict(method=method,usable=usable,rms_m=round(rms,1),max_m=round(max(errors),1),
+    return transform, dict(method=method,usable=usable,rms_m=round(rms,1),max_m=round(max(errors),1),**diagnostics,
                            matches=matches,matrix=[[z.real,z.imag] for z in transform],controls=controls,
                            message='Review the alignment before accepting geometry.' if usable else 'Alignment error exceeds the review limit.')
 
@@ -747,6 +821,11 @@ def prepare_overlay(raw, airport, runways, controls=()):
         rgba=ImageOps.exif_transpose(source).convert('RGBA')
     if rgba.getchannel('A').getextrema()!=(0,255):
         raise ValueError('Use a diagram PNG with a transparent background and solid markings')
+    # The pavement layer uses numbered runway axes, excluding separate water/compass facilities.
+    numbered=[runway for runway in runways
+              if all(RUNWAY_END.fullmatch(end) for end in runway['properties']['ref'].split('/'))]
+    if numbered:
+        runways=numbered
     # Control points can also place airports outside the FAA survey.
     extent=bounds_of(runways) if runways else {
         'min_lon':airport['longitude']-.15,'max_lon':airport['longitude']+.15,
