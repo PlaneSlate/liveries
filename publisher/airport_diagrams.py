@@ -193,7 +193,7 @@ def align(shapes, geo, size, controls):
         target=[project(*p['geo']) for p in controls]
         b=geo['bounds']
         if any(not b['min_lon']<=p['geo'][0]<=b['max_lon'] or not b['min_lat']<=p['geo'][1]<=b['max_lat'] for p in controls):
-            raise ValueError('Select control points within the OSM airport extent')
+            raise ValueError('Select control points within the airport extent')
         if len(source)<3 or np.linalg.svd(np.array(source)-np.mean(source,axis=0),compute_uv=False)[1]<max(size)*.012:
             raise ValueError('Use at least three well separated, non-collinear control points')
         transform=similarity(source,target)
@@ -346,3 +346,85 @@ def approved_geometry(geo, analysis, approved, reference):
     return {**geo,'features':features,'bounds':bounds_of(features),
         'counts':dict(Counter(f['properties']['feature'] for f in features)),
         'diagram_source':dict(source=reference['source'],license=reference['license'],edition=reference['edition'],page=analysis['page'],sha256=reference['file']['sha256'],reviewed_features=len(additions))}
+
+
+FAA_RUNWAY_SOURCE = 'https://nfdc.faa.gov/webContent/28DaySub/extra/29_Oct_2026_APT_CSV.zip'
+
+
+def surveyed_runways(icao, archive):
+    """Return surveyed FAA runway ends, independent of any base map."""
+    import csv
+    from collections import defaultdict
+    from zipfile import ZipFile
+
+    with ZipFile(archive) as data, data.open('APT_BASE.csv') as raw:
+        airports = {row['SITE_NO'] for row in csv.DictReader(io.TextIOWrapper(raw, encoding='utf-8-sig'))
+                    if row['ICAO_ID'] == icao and row['ARPT_STATUS'] == 'O'}
+        if len(airports) != 1:
+            return []
+        ends = defaultdict(dict)
+        with data.open('APT_RWY_END.csv') as runway_file:
+            for row in csv.DictReader(io.TextIOWrapper(runway_file, encoding='utf-8-sig')):
+                if row['SITE_NO'] not in airports or not row['LAT_DECIMAL'] or not row['LONG_DECIMAL']:
+                    continue
+                coords = [float(row['LONG_DECIMAL']), float(row['LAT_DECIMAL'])]
+                if coordinate(coords):
+                    ends[row['RWY_ID']][row['RWY_END_ID']] = coords
+    return [dict(geometry=dict(type='LineString',coordinates=[points[end] for end in ref.split('/')]),
+                 properties=dict(feature='runway',ref=ref))
+            for ref,points in sorted(ends.items()) if len(points)==2 and set(ref.split('/'))==set(points)]
+
+
+def prepare_overlay(raw, airport, runways, controls=()):
+    """Build one transparent north-up raster and its Mercator extent."""
+    import cv2
+
+    cv2.setNumThreads(1)
+    cv2.setRNGSeed(0)
+    white,_,_=read_diagram(raw,'png',1)
+    with Image.open(io.BytesIO(raw)) as source:
+        source.thumbnail((1800,1800),Image.Resampling.LANCZOS)
+        rgba=ImageOps.exif_transpose(source).convert('RGBA')
+    if rgba.getchannel('A').getextrema()!=(0,255):
+        raise ValueError('Use a diagram PNG with a transparent background and solid markings')
+    # Control points can also place airports outside the FAA survey.
+    extent=bounds_of(runways) if runways else {
+        'min_lon':airport['longitude']-.15,'max_lon':airport['longitude']+.15,
+        'min_lat':airport['latitude']-.12,'max_lat':airport['latitude']+.12}
+    if controls:
+        extent={key:value+(-.05 if key.startswith('min_') else .05) for key,value in extent.items()}
+    shapes=[] if controls else structural_shapes(white,[])
+    transform,fit=align(shapes,dict(bounds=extent,features=runways),rgba.size,controls)
+    if not fit['usable'] or fit['rms_m']>45 or fit['max_m']>80:
+        raise ValueError('Diagram alignment needs three distinct reference points or matching surveyed runways')
+    width,height=rgba.size
+    corners=[mapped(transform,p) for p in ((0,0),(width,0),(0,height),(width,height))]
+    left,right=min(x for x,_ in corners),max(x for x,_ in corners)
+    bottom,top=min(y for _,y in corners),max(y for _,y in corners)
+    meters_per_pixel=max(right-left,top-bottom)/800
+    if not 0<meters_per_pixel<=120:
+        raise ValueError('Diagram footprint exceeds airport overlay limits')
+    size=(math.ceil((right-left)/meters_per_pixel),math.ceil((top-bottom)/meters_per_pixel))
+    a=meters_per_pixel/transform[0]
+    c=(complex(left,top)-transform[1])/transform[0]
+    raster=rgba.transform(size,Image.Transform.AFFINE,
+        (a.real,a.imag,c.real,-a.imag,a.real,-c.imag),Image.Resampling.BICUBIC)
+    crop=raster.getchannel('A').getbbox()
+    if not crop:raise ValueError('Diagram has no visible airport')
+    x0,y0,x1,y1=crop
+    bounds=dict(min_x=left+x0*meters_per_pixel,min_y=top-y1*meters_per_pixel,
+                max_x=left+x1*meters_per_pixel,max_y=top-y0*meters_per_pixel)
+    x,y=project(airport['longitude'],airport['latitude'])
+    if not bounds['min_x']-2500<=x<=bounds['max_x']+2500 or not bounds['min_y']-2500<=y<=bounds['max_y']+2500:
+        raise ValueError('Diagram footprint does not match the airport position')
+    raster=raster.crop(crop)
+    runway_paths=[]
+    for feature in runways:
+        points=[[(x-bounds['min_x'])/meters_per_pixel,(bounds['max_y']-y)/meters_per_pixel]
+                for x,y in (project(*p) for p in feature['geometry']['coordinates'])]
+        if all(0<=x<=raster.width and 0<=y<=raster.height for x,y in points):
+            runway_paths.append(dict(ref=feature['properties']['ref'],points=points))
+    out=io.BytesIO()
+    raster.save(out,format='PNG',optimize=True)
+    return out.getvalue(),dict(width=raster.width,height=raster.height,rendering_bounds=bounds,
+        runways=runway_paths),dict(method=fit['method'],rms_m=fit['rms_m'],max_m=fit['max_m'],matches=fit['matches'])

@@ -1,9 +1,9 @@
 """Authenticated background runner; job inputs and outputs use the existing R2 store."""
-import hashlib,hmac,json,os,re,sys,tempfile,urllib.request
+import hashlib,hmac,io,json,os,re,sys,tempfile,urllib.request
 from datetime import datetime,timezone
 from pathlib import Path
 from airport_maps import fetch_geometry,render,encoded,sha,VARIANTS,PALETTES
-from airport_diagrams import analyze,approved_geometry,MAX_DOCUMENT
+from airport_diagrams import analyze,approved_geometry,prepare_overlay,surveyed_runways,FAA_RUNWAY_SOURCE,MAX_DOCUMENT
 from publisher import R2
 
 def put(store,key,data,content='application/json'):
@@ -17,7 +17,7 @@ def put(store,key,data,content='application/json'):
  with urllib.request.urlopen(request,timeout=90) as response:
   if response.status not in (200,201):raise ValueError('Airport map storage failed')
 def run(store,job,work,save):
- if set(job)-{'schema','id','mode','airport','identity','version','options','source','created_at','reference'} or job.get('schema')!=1 or job.get('mode') not in ('fetch','render','analyze','build'):raise ValueError('Invalid map job')
+ if set(job)-{'schema','id','mode','airport','identity','version','options','source','created_at','reference'} or job.get('schema')!=1 or job.get('mode') not in ('fetch','render','analyze','build','overlay'):raise ValueError('Invalid map job')
  airport=job['airport'];icao=airport['icao'];id=job['id']
  if not re.fullmatch('[A-Z0-9]{4}',icao) or not re.fullmatch('[a-f0-9-]{36}',id):raise ValueError('Invalid map job identity')
  prefix='airport-maps/jobs/'+id+'/'
@@ -43,13 +43,28 @@ def run(store,job,work,save):
   path=work/'geometry.geojson';store.get(ref['key'],path,ref['sha256'],ref['bytes']);geo=json.loads(path.read_bytes())
   if geo['airport_icao']!=icao:raise ValueError('Source airport mismatch')
  reference=job.get('reference')
- if job['mode']=='analyze':
-  progress('Extracting and comparing reference diagram geometry')
+ if job['mode'] in ('analyze','overlay'):
+  progress('Aligning the airport diagram' if job['mode']=='overlay' else 'Extracting and comparing reference diagram geometry')
   if not reference or reference.get('format') not in ('pdf','png','jpeg'):raise ValueError('Invalid diagram format')
   file=reference['file']
   if (not re.fullmatch(r'airport-maps/references/[a-f0-9-]{36}/[a-f0-9]{64}\.(pdf|png|jpeg)',file['key'])
       or not 0<file['bytes']<=MAX_DOCUMENT):raise ValueError('Invalid diagram reference')
   path=work/'diagram';store.get(file['key'],path,file['sha256'],file['bytes'])
+  if job['mode']=='overlay':
+   controls=reference['controls'];runways=[]
+   if not controls:
+    request=urllib.request.Request(FAA_RUNWAY_SOURCE,headers={'User-Agent':'PlaneSlate-AirportDiagram/1.0'})
+    limit=24*1024**2
+    with urllib.request.urlopen(request,timeout=40) as response:archive=response.read(limit+1)
+    if len(archive)>limit:raise ValueError('FAA runway source exceeds download limit')
+    runways=surveyed_runways(icao,io.BytesIO(archive))
+   png,meta,fit=prepare_overlay(path.read_bytes(),airport,runways,controls)
+   payload=asset(png,'.png')
+   details=dict(**meta,airport_icao=icao,style='diagram_overlay',projection='EPSG:3857',
+      rotation_deg=0,asset_version=job['version'],sha256=payload['sha256'],bytes=payload['bytes'])
+   return dict(schema=1,id=id,mode='overlay',kind='overlay',identity=job['identity'],version=job['version'],
+      reference_token=reference['token'],reference_id=reference['id'],alignment=fit,
+      assets=[dict(**payload,metadata=dict(**details,variant=variant)) for variant in ('mini','plus')])
   png,report=analyze(path.read_bytes(),reference['format'],reference['page'],geo,reference['controls'])
   return dict(schema=1,id=id,mode='analyze',identity=job['identity'],reference_id=reference['id'],
       osm_sha=ref['sha256'] if ref else None,page=report['page'],pages=report['pages'],
