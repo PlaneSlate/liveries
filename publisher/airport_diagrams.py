@@ -359,6 +359,169 @@ def align_labelled_runways(image, axes, known, widths, ground_factor):
     return transform,errors,[dict(candidate=item[1]+1,ref=name) for (name,_),item in zip(known,combination)]
 
 
+def align_overlay_geometry(image, axes, features, ground_factor):
+    """Match complete runway layouts when a chart only exposes some end designators."""
+    from itertools import product
+    import cv2
+    import numpy as np
+
+    if not 2<=len(features)<=8 or len(axes)<len(features):
+        return None
+    mask=cv2.inRange(cv2.cvtColor(np.asarray(image),cv2.COLOR_RGB2GRAY),0,114)
+    glyphs=runway_end_labels(mask,axes)
+    centered=[measure_runway_stroke(mask,axis) for axis in axes]
+    targets=[]
+    for feature in features:
+        props=feature['properties']
+        ends=feature['geometry']['coordinates']
+        thresholds=props.get('thresholds',(None,None))
+        for points in product(*[(end,threshold) if threshold else (end,) for end,threshold in zip(ends,thresholds)]):
+            targets.append((props['ref'],[project(*p) for p in points],props.get('width_m',0)))
+    pairs=[]
+    for i,(axis,width) in enumerate(centered):
+        if width is None:
+            continue
+        for direction in (0,1):
+            detected=axis if not direction else axis[::-1]
+            labelled=axes[i] if not direction else axes[i][::-1]
+            for j,(ref,coordinates,survey_width) in enumerate(targets):
+                scale=math.dist(*coordinates)*ground_factor/math.dist(*detected)
+                if not .1<=scale<=80 or survey_width and not .52<=width*scale/survey_width<=1.9:
+                    continue
+                names=ref.split('/')
+                scores=[runway_label_score(glyphs,labelled[index],labelled[1-index],name)
+                        for index,name in enumerate(names)]
+                contradicted=any(
+                    reversed_score is not None and reversed_score<.21 and (score is None or reversed_score+.045<score)
+                    for score,reversed_score in zip(scores,[
+                        runway_label_score(glyphs,labelled[index],labelled[1-index],names[1-index])
+                        for index in range(2)
+                    ]))
+                if not contradicted:
+                    evidence=sum(score is not None and score<=.24 for score in scores)
+                    pairs.append((i,j,detected,coordinates,evidence))
+    if not pairs:
+        return None
+    src=np.asarray([p[2] for p in pairs]);geo=np.asarray([p[3] for p in pairs])
+    source=src[:,:,0]-1j*src[:,:,1];destination=geo[:,:,0]+1j*geo[:,:,1]
+    matches={}
+    for anchor in pairs:
+        scale,offset=similarity(anchor[2],anchor[3])
+        errors=np.abs(scale*source+offset-destination).max(axis=1)*ground_factor
+        used_axes,used_runways,chosen=set(),set(),[]
+        for k in sorted(np.flatnonzero(errors<=165),key=lambda k:errors[k]-12*pairs[k][4]):
+            i,j,_,_,_=pairs[k]
+            ref=targets[j][0]
+            if i not in used_axes and ref not in used_runways:
+                used_axes.add(i);used_runways.add(ref);chosen.append(int(k))
+        if len(chosen)==len(features) and sum(pairs[i][4] for i in chosen)>=2:
+            matches[tuple(sorted(chosen))]=None
+    solutions=[]
+    for chosen in matches:
+        selected=[pairs[k] for k in chosen]
+        xy=[p for _,_,axis,_,_ in selected for p in axis]
+        projected=[p for _,_,_,positions,_ in selected for p in positions]
+        transform=similarity(xy,projected)
+        errors=[math.dist(mapped(transform,p),q)*ground_factor for p,q in zip(xy,projected)]
+        rms=math.sqrt(sum(error*error for error in errors)/len(errors))
+        if rms<=45 and max(errors)<=80:
+            solutions.append((rms-3*sum(row[4] for row in selected),transform,errors,selected))
+    if not solutions:
+        return None
+    solutions.sort(key=lambda row:row[0])
+    score,transform,errors,selected=solutions[0]
+    for other,guess,_,_ in solutions[1:]:
+        if other>score+12:
+            break
+        if any(math.dist(mapped(transform,p),mapped(guess,p))*ground_factor>85
+               for p in ((0,0),(image.width,image.height))):
+            return None
+    return transform,errors,[dict(candidate=i+1,ref=targets[j][0]) for i,j,_,_,_ in selected]
+
+
+def align_surveyed_centerlines(image, axes, geo, coarse, matches, ground_factor):
+    """Use three verified centerlines when charted endpoints are cropped or displaced."""
+    import cv2
+    import numpy as np
+
+    if len(matches)<3:
+        return None
+    mask=cv2.inRange(cv2.cvtColor(np.asarray(image),cv2.COLOR_RGB2GRAY),0,114)
+    glyphs=runway_end_labels(mask,axes)
+    targets=dict(runway_controls(geo))
+    layout=[]
+    evidence=0
+    for match in matches:
+        ref=match['ref']
+        a=axes[match['candidate']-1]
+        source,stroke=measure_runway_stroke(mask,a)
+        if stroke is None:
+            return None
+        target=np.asarray(targets[ref])
+        initial=np.asarray([mapped(coarse,p) for p in source])
+        if np.linalg.norm(initial-target)>np.linalg.norm(initial-target[::-1]):
+            source=source[::-1]
+            a=a[::-1]
+        scores=[runway_label_score(glyphs,a[i],a[1-i],name) for i,name in enumerate(ref.split('/'))]
+        if any(score is not None and score<=.24 for score in scores):
+            evidence+=1
+        s=np.asarray(source)
+        direction=target[1]-target[0]
+        direction/=np.linalg.norm(direction)
+        layout.append((s,target,direction))
+    if evidence<2:
+        return None
+    orientation=0j
+    for source,_,direction in layout:
+        dx,dy=source[1]-source[0]
+        image_axis=complex(dx,-dy)
+        orientation+=complex(*direction)*image_axis.conjugate()*abs(image_axis)
+    if not orientation:
+        return None
+    rotation=orientation/abs(orientation)
+    if abs(math.degrees(math.atan2((rotation/coarse[0]).imag,(rotation/coarse[0]).real)))>2:
+        return None
+    size=max(image.size)
+    origin=np.mean([target.mean(axis=0) for _,target,_ in layout],axis=0)
+    equations,positions=[],[]
+    for source,target,direction in layout:
+        normal=np.array([-direction[1],direction[0]])
+        x,y=source.mean(axis=0)
+        midpoint=rotation*complex(x,-y)
+        equations.append([normal@np.array([midpoint.real,midpoint.imag])/size,*normal])
+        positions.append(normal@(target.mean(axis=0)-origin))
+    if np.linalg.cond(equations)>80:
+        return None
+    scale,x,y=np.linalg.lstsq(equations,positions,rcond=None)[0]
+    scale/=size
+    if not .92<=scale/abs(coarse[0])<=1.08:
+        return None
+    transform=rotation*scale,complex(*(origin+np.array([x,y])))
+    across,along=[],[]
+    inverse=1/transform[0]
+    for source,target,direction in layout:
+        delta=np.asarray([mapped(transform,p) for p in source])-target
+        across.extend(np.abs(delta@np.array([-direction[1],direction[0]]))*ground_factor)
+        endpoint_errors=np.abs(delta@direction)*ground_factor
+        # Trimmed or drawn-over endpoints may differ; the surveyed centerline is the anchor.
+        length=np.linalg.norm(target[1]-target[0])*ground_factor
+        if max(endpoint_errors)>min(150,length*.10):
+            return None
+        along.extend(endpoint_errors)
+        landing=(target[0]+(target[1]-target[0])*np.linspace(.15,.85,25)[:,None])
+        in_image=(landing[:,0]+1j*landing[:,1]-transform[1])*inverse
+        cols,rows=np.rint(in_image.real).astype(int),np.rint(-in_image.imag).astype(int)
+        valid=(rows>=0)&(rows<mask.shape[0])&(cols>=0)&(cols<mask.shape[1])
+        if not np.all(valid) or np.mean(mask[rows,cols]!=0)<.92:
+            return None
+    rms=math.sqrt(sum(error*error for error in across)/len(across))
+    if rms>20 or max(across)>35 or np.median(along)>45:
+        return None
+    return transform,dict(method='runway-match',usable=True,matches=matches,
+                          rms_m=round(rms,1),max_m=round(float(max(across)),1),
+                          metric='centerline',longitudinal_max_m=round(float(max(along)),1))
+
+
 def align(shapes, geo, size, controls, labelled_image=None):
     import numpy as np
     width,height=size
@@ -554,6 +717,7 @@ def surveyed_runways(icao, archive):
                     if row['SITE_NO'] in airports and row['RWY_WIDTH'].isdigit() and int(row['RWY_WIDTH'])>0:
                         widths[row['RWY_ID']]=int(row['RWY_WIDTH'])*.3048
         ends = defaultdict(dict)
+        thresholds = defaultdict(dict)
         with data.open('APT_RWY_END.csv') as runway_file:
             for row in csv.DictReader(io.TextIOWrapper(runway_file, encoding='utf-8-sig')):
                 if row['SITE_NO'] not in airports or not row['LAT_DECIMAL'] or not row['LONG_DECIMAL']:
@@ -561,8 +725,13 @@ def surveyed_runways(icao, archive):
                 coords = [float(row['LONG_DECIMAL']), float(row['LAT_DECIMAL'])]
                 if coordinate(coords):
                     ends[row['RWY_ID']][row['RWY_END_ID']] = coords
+                lon=row.get('LONG_DISPLACED_THR_DECIMAL')
+                lat=row.get('LAT_DISPLACED_THR_DECIMAL')
+                if lon and lat and coordinate(point:=[float(lon),float(lat)]):
+                    thresholds[row['RWY_ID']][row['RWY_END_ID']]=point
     return [dict(geometry=dict(type='LineString',coordinates=[points[end] for end in ref.split('/')]),
-                 properties=dict(feature='runway',ref=ref,width_m=widths.get(ref,0)))
+                 properties=dict(feature='runway',ref=ref,width_m=widths.get(ref,0),
+                                 thresholds=[thresholds[ref].get(end) for end in ref.split('/')]))
             for ref,points in sorted(ends.items()) if len(points)==2 and set(ref.split('/'))==set(points)]
 
 
@@ -585,7 +754,20 @@ def prepare_overlay(raw, airport, runways, controls=()):
     if controls:
         extent={key:value+(-.05 if key.startswith('min_') else .05) for key,value in extent.items()}
     shapes=[] if controls else structural_shapes(white,[])
-    transform,fit=align(shapes,dict(bounds=extent,features=runways),rgba.size,controls,white)
+    geo=dict(bounds=extent,features=runways)
+    transform,fit=align(shapes,geo,rgba.size,controls,white)
+    if not controls and (not fit['usable'] or fit['rms_m']>45 or fit['max_m']>80):
+        ground=math.cos(math.radians((extent['min_lat']+extent['max_lat'])/2))
+        axes=[points for kind,_,points in shapes if kind=='runway'][:24]
+        fallback=align_overlay_geometry(white,axes,runways,ground)
+        if fallback:
+            transform,errors,matches=fallback
+            fit=dict(method='runway-match',usable=True,matches=matches,
+                     rms_m=round(math.sqrt(sum(e*e for e in errors)/len(errors)),1),max_m=round(max(errors),1))
+        elif transform:
+            centerlines=align_surveyed_centerlines(white,axes,geo,transform,fit.get('matches',[]),ground)
+            if centerlines:
+                transform,fit=centerlines
     if not fit['usable'] or fit['rms_m']>45 or fit['max_m']>80:
         raise ValueError(fit['message'] if not fit['usable'] else 'Runway match exceeds the overlay accuracy limit.')
     width,height=rgba.size
@@ -618,4 +800,4 @@ def prepare_overlay(raw, airport, runways, controls=()):
     out=io.BytesIO()
     raster.save(out,format='PNG',optimize=True)
     return out.getvalue(),dict(width=raster.width,height=raster.height,rendering_bounds=bounds,
-        runways=runway_paths),dict(method=fit['method'],rms_m=fit['rms_m'],max_m=fit['max_m'],matches=fit['matches'])
+        runways=runway_paths),{key:fit[key] for key in ('method','rms_m','max_m','matches','metric','longitudinal_max_m') if key in fit}
