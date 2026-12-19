@@ -432,17 +432,64 @@ def align_parallel_centerlines(mask, combination, known, widths, ground_factor):
     return transform,across.ravel().tolist(),dict(metric='centerline',longitudinal_max_m=round(float(along.max()),1))
 
 
+def outlined_runway_axes(mask):
+    """Find long, enclosed white runway interiors, including crossings split by solid ink."""
+    import cv2
+    import numpy as np
+
+    contours,hierarchy=cv2.findContours(mask,cv2.RETR_CCOMP,cv2.CHAIN_APPROX_SIMPLE)
+    if hierarchy is None:
+        return []
+    minimum=max(mask.shape)*.09
+    parts=[]
+    for contour,links in zip(contours,hierarchy[0]):
+        if links[3]<0:
+            continue
+        center,(width,length),angle=cv2.minAreaRect(contour)
+        if width>length:
+            width,length=length,width
+        else:
+            angle+=90
+        if width<3 or length<max(minimum,9*width) or cv2.contourArea(contour)<.82*length*width:
+            continue
+        angle=math.radians(angle)
+        direction=np.array([math.cos(angle),math.sin(angle)])
+        center=np.array(center)
+        parts.append((center-length/2*direction,center+length/2*direction,width))
+
+    parts.sort(key=lambda part: -np.linalg.norm(part[1]-part[0]))
+    parts=parts[:12]
+    combined=[]
+    for i,(start,end,width) in enumerate(parts):
+        direction=(end-start)/np.linalg.norm(end-start)
+        normal=np.array([-direction[1],direction[0]])
+        for other_start,other_end,other_width in parts[i+1:]:
+            if not .85<=other_width/width<=1.18:
+                continue
+            if max(abs(np.dot(p-start,normal)) for p in (other_start,other_end))>max(2,.14*width):
+                continue
+            length=np.linalg.norm(end-start)
+            lo,hi=sorted(np.dot(p-start,direction) for p in (other_start,other_end))
+            if 0<lo-length<=2.5*width or 0<-hi<=2.5*width:
+                combined.append((start+min(0,lo)*direction,start+max(length,hi)*direction,width))
+    return [([start.tolist(),end.tolist()],float(width)) for start,end,width in combined[:12]+parts]
+
+
 def align_overlay_geometry(image, axes, features, ground_factor):
     """Match complete runway layouts when a chart only exposes some end designators."""
     from itertools import product
     import cv2
     import numpy as np
 
-    if not 2<=len(features)<=8 or len(axes)<len(features):
+    if not 2<=len(features)<=8:
         return None
     mask=cv2.inRange(cv2.cvtColor(np.asarray(image),cv2.COLOR_RGB2GRAY),0,114)
+    outlined=outlined_runway_axes(mask)
+    if len(axes)+len(outlined)<len(features):
+        return None
+    centered=[measure_runway_stroke(mask,axis) for axis in axes]+outlined
+    axes=axes+[axis for axis,_ in outlined]
     glyphs=runway_end_labels(mask,axes)
-    centered=[measure_runway_stroke(mask,axis) for axis in axes]
     targets=[]
     for feature in features:
         props=feature['properties']
