@@ -200,20 +200,9 @@ def prepare(snapshot, libraries, output, version, sequence, baselines=(), reposi
     catalog = output / ('planeslate-catalog-' + version + '.zip')
     write_package(files, catalog)
     catalogs={};extra_assets=[]
-    if any(a.get('maps') for a in snapshot.get('airports',[])):
-        for variant in ('mini','plus'):
-            package=output/('planeslate-catalog-'+variant+'-'+version+'.zip')
-            device_files=build_catalog(snapshot,version,sequence,airport_logos=airport_logos,airport_map_images=airport_map_images,airport_map_variant=variant,alliance_logos=alliance_logos)
-            write_package(device_files,package);catalogs[variant]=metadata(package)
-    if any(a.get('maps') and a['maps'].get('kind')!='overlay' for a in snapshot.get('airports',[])):
-        sources=output/('airport-maps-source-'+version+'.zip')
-        if not airport_map_sources:raise ValueError('Airport map source archive required')
-        with zipfile.ZipFile(sources,'x',zipfile.ZIP_DEFLATED) as archive:
-            for name,raw in sorted(airport_map_sources.items()):
-                if not re.fullmatch('[A-Z0-9]{4}\\.geojson',name):raise ValueError('Invalid airport source name')
-                info=zipfile.ZipInfo(name,(2026,11,3,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED;archive.writestr(info,raw)
-            archive.writestr('LICENSE.txt','© OpenStreetMap contributors. Geographic source data: ODbL-1.0. https://www.openstreetmap.org/copyright\n')
-        extra_assets.append(metadata(sources))
+    # Device releases deliberately use only the common, map-free airport catalog.
+    # Captured diagram metadata remains in the snapshot for provenance/retries, but
+    # no rendered diagrams, overlays or source archives are shipped to these devices.
     products = []
     for product in PRODUCTS:
         path = output / (product + '-content-' + version + '.psu')
@@ -242,7 +231,7 @@ def prepare(snapshot, libraries, output, version, sequence, baselines=(), reposi
         release_tag='content-'+version, repository=repository)
     descriptor['device_assets']={'plus_1280':plus_asset}
     if catalogs:descriptor['airport_map_catalogs']=catalogs
-    current_maps={a['icao']:sha(encoded(a['maps'])) for a in snapshot.get('airports',[]) if a.get('maps')}
+    current_maps={}
     if current_maps or airport_map_baselines:
         previous=airport_map_baselines or {};comparisons={}
         for baseline,old in previous.items():
