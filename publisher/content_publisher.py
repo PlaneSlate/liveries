@@ -46,10 +46,10 @@ def publish_sd_downloads(output, version, github):
 
     with tempfile.TemporaryDirectory(dir=Path(output).parent) as temp:
         folder = Path(temp)
-        for product, variant in zip(SD_PRODUCTS, (None, 'mini', 'plus')):
+        for product in SD_PRODUCTS:
             name = f'{product}-sd-card-{version}.zip'
             build_sd_download(Path(output) / f'{product}-content-{version}.psu',
-                product, folder / name, variant=variant)
+                product, folder / name)
         checksums = {path.name: digest(path) for path in sorted(folder.iterdir())}
         sums = folder / 'SHA256SUMS.txt'
         sums.write_bytes(''.join(f'{value}  {name}\n' for name, value in checksums.items()).encode())

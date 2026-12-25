@@ -37,6 +37,8 @@ jobs:
         run: |
           python3 -m venv tools
           tools/bin/python -m pip install --disable-pip-version-check -r source/publisher/requirements.txt
+      - name: Verify map-free content and microSD export for all devices
+        run: tools/bin/python -m unittest discover -s source/publisher -p test_device_airport_diagrams.py -v
       - name: Restore untrusted content-addressed originals
         uses: actions/cache@v4
         with:

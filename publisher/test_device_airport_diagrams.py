@@ -4,12 +4,34 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import zipfile
+from copy import deepcopy
 
 from PIL import Image
 from airport_catalog import check
 from catalog_package import AIRCRAFT_FIELDS, encoded, sha, write_package
 from content_release import prepare, verify
 from sd_manager import ContentPackage, Package
+from content_publisher import publish_sd_downloads
+
+
+class LocalGitHub:
+    """Exercise the complete SD release stage without any external publication."""
+    def __init__(self):
+        self.release=None;self.uploads={};self.activations=0
+    def request(self,method,path,data=None):
+        if method=='GET':
+            return [] if path.startswith('/releases?') else deepcopy(self.release)
+        if method=='POST':
+            self.release=dict(id=1,assets=[],**data)
+        elif method=='PATCH':
+            self.release.update(data);self.activations+=1
+        else:raise AssertionError(method)
+        return deepcopy(self.release)
+    def upload(self,release_id,path):
+        assert release_id==1
+        raw=path.read_bytes();self.uploads[path.name]=raw
+        self.release['assets'].append(dict(name=path.name,state='uploaded',size=len(raw),digest='sha256:'+sha(raw)))
 
 
 class DeviceAirportDiagramsTests(unittest.TestCase):
@@ -54,6 +76,19 @@ class DeviceAirportDiagramsTests(unittest.TestCase):
                         self.assertNotIn('maps',row);self.assertEqual(row['icao'],'LSZH');self.assertIn(logo,raw);self.assertNotIn(diagram,raw)
                     finally:catalog.close()
                 finally:content.close()
+            github=LocalGitHub()
+            publish_sd_downloads(output,'1.0.43',github)
+            self.assertFalse(github.release['draft']);self.assertEqual(github.activations,1)
+            self.assertEqual(set(github.uploads),{'SHA256SUMS.txt',*[p+'-sd-card-1.0.43.zip' for p in ('micro_360','mini_800','plus_1280')]})
+            for product in ('micro_360','mini_800','plus_1280'):
+                with zipfile.ZipFile(io.BytesIO(github.uploads[product+'-sd-card-1.0.43.zip'])) as archive:
+                    self.assertIsNone(archive.testzip());self.assertIn('usb-content.a',archive.namelist())
+                    manifest=json.loads(archive.read('catalog/manifest.json'))
+                    raw=archive.read(manifest['airports']['path']);self.assertNotIn('maps',check(raw)[0])
+                    self.assertIn(logo,raw);self.assertNotIn(diagram,raw)
+            # Existing verified SD releases remain immutable and safe to retry.
+            first=deepcopy(github.uploads);publish_sd_downloads(output,'1.0.43',github)
+            self.assertEqual(github.uploads,first);self.assertEqual(github.activations,1)
 
 
 if __name__=='__main__':unittest.main()
